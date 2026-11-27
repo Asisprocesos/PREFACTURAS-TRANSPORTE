@@ -25,11 +25,14 @@ delete from cron.job_run_details
 where end_time < now() - interval '7 days';
 
 -- ── PASO 3: devolver el espacio al disco ───────────────────────────────────
--- VACUUM no puede ir junto con otras sentencias: ejecutar cada línea SOLA
--- (seleccionarla y pulsar Run). Bloquea la tabla unos segundos; correrlo
--- cuando nadie esté importando.
-vacuum full public.importacion_fila;
-vacuum cron.job_run_details;
+-- VACUUM FULL no sirve desde el SQL Editor de Supabase (lo envuelve en una
+-- transacción: "VACUUM cannot run inside a transaction block"). CLUSTER con
+-- tabla e índice explícitos sí se permite dentro de una transacción y
+-- reescribe la tabla igual que VACUUM FULL, liberando el espacio. Bloquea
+-- la tabla unos segundos: correrlo cuando nadie esté importando.
+cluster public.importacion_fila using importacion_fila_importacion_idx;
+-- El historial de pg_cron no hace falta compactarlo: autovacuum reutiliza
+-- el espacio liberado para las ejecuciones nuevas.
 
 -- ── PASO 4: comprobar el tamaño final ──────────────────────────────────────
 select pg_size_pretty(pg_database_size(current_database())) as tamano_base;
