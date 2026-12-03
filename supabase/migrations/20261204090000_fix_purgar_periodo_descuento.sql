@@ -1,0 +1,22 @@
+-- Fix de 20261203090000_purgar_periodo.sql: "descuento" (multas por ODT) se
+-- guarda atada a odt_id, no a prefactura_id (prefactura_id quedó legado,
+-- "ya no se usa para escribir" — ver 20260930130000_descuento_por_odt.sql),
+-- así que la cascada de borrar `prefactura` no la limpiaba. Al intentar
+-- borrar `odt` después, chocaba con "descuento_odt_id_fkey" (sin "on delete
+-- cascade" tampoco) y toda la función fallaba — de forma segura: al ser una
+-- sola función plpgsql, un error la revierte entera, así que ningún período
+-- quedó a medio purgar por este bug.
+-- Se agrega el borrado explícito de `descuento` por odt_id antes de borrar
+-- `odt`. Sin riesgo para otros períodos: un `odt_id` siempre pertenece a un
+-- único período (no cambia de período nunca), así que un descuento atado a
+-- la ODT de este período no puede estar reflejándose en ninguna prefactura
+-- de otro período.
+--
+-- De paso, por seguridad (no por un error visto todavía): se suelta antes
+-- prefactura.prefactura_original_id (la secundaria/ajuste apunta a su
+-- principal, mismo período siempre) para no depender del orden interno en
+-- que un DELETE masivo procesa filas que se referencian entre sí.
+-- Cada sentencia está en UNA sola línea a propósito (ver migraciones
+-- anteriores): el editor/proceso que corre esto ejecuta línea por línea.
+create or replace function public.purgar_periodo(p_periodo_id uuid) returns void language plpgsql security invoker set search_path = public as $$ declare v_estado public.estado_periodo; begin select estado into v_estado from public.periodo where id = p_periodo_id; if v_estado is null then raise exception 'Período no encontrado.'; end if; if v_estado not in ('CERRADO', 'ARCHIVADO') then raise exception 'Solo se pueden purgar períodos CERRADO o ARCHIVADO (este está %).', v_estado; end if; insert into public.odt_indice_historico (guia, placa, periodo_id, valor) select o.guia, o.placa_normalizada, o.periodo_id, coalesce(o.valor_final, o.valor) from public.odt o where o.periodo_id = p_periodo_id and not exists (select 1 from public.odt_indice_historico h where h.periodo_id = p_periodo_id and h.guia = o.guia); update public.prefactura set prefactura_original_id = null where periodo_id = p_periodo_id and prefactura_original_id is not null; delete from public.prefactura_detalle where odt_id in (select id from public.odt where periodo_id = p_periodo_id); delete from public.envio_correo where prefactura_id in (select id from public.prefactura where periodo_id = p_periodo_id); delete from public.novedad where periodo_id = p_periodo_id; delete from public.prefactura where periodo_id = p_periodo_id; delete from public.descuento where odt_id in (select id from public.odt where periodo_id = p_periodo_id); delete from public.odt where periodo_id = p_periodo_id; delete from public.importacion where periodo_id = p_periodo_id; update public.periodo set estado = 'PURGADO' where id = p_periodo_id; end; $$;
+comment on function public.purgar_periodo(uuid) is 'Borra POR COMPLETO un período CERRADO/ARCHIVADO: ODT, prefacturas (cascada a documento_pdf/factura_transportista), descuentos por ODT, envíos de correo, novedades e importaciones (cascada a importacion_fila) — ya no hay restaurar. Construye antes el índice liviano odt_indice_historico para que la búsqueda histórica siga funcionando. El respaldo (Excel + PDF) se descarga aparte, ANTES de llamar a esto, desde /api/periodos/{id}/respaldo. El borrado de Storage (PDF + Excel de importación) lo hace purgarPeriodoAction en TypeScript, después de que esta función termine con éxito.';
