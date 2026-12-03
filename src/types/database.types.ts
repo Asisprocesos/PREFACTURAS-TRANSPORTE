@@ -10,7 +10,7 @@
 export type Json = string | number | boolean | null | { [key: string]: Json | undefined } | Json[];
 
 export type RolUsuario = "ADMIN" | "OPERADOR_TRANSPORTE" | "CONSULTA";
-export type EstadoPeriodo = "ABIERTO" | "CERRADO" | "ARCHIVADO";
+export type EstadoPeriodo = "ABIERTO" | "CERRADO" | "ARCHIVADO" | "PURGADO";
 export type EstadoImportacion = "BORRADOR" | "VALIDADA" | "CONFIRMADA" | "REVERTIDA";
 export type DecisionFila = "INSERTAR" | "OMITIR" | "CORREGIR" | "ACTUALIZAR";
 export type EstadoPrefactura =
@@ -961,6 +961,7 @@ export interface Database {
       };
       revertir_importacion: { Args: { p_importacion_id: string }; Returns: undefined };
       eliminar_importacion: { Args: { p_importacion_id: string }; Returns: undefined };
+      purgar_periodo: { Args: { p_periodo_id: string }; Returns: undefined };
       generar_prefacturas_periodo: {
         Args: { p_periodo_id: string };
         Returns: {

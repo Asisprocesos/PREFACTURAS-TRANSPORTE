@@ -175,3 +175,69 @@ export async function archivarPeriodosAntiguosAction(): Promise<ResultadoArchiva
   }
   return { ok: true, archivados };
 }
+
+const CONCURRENCIA_BORRADO_STORAGE = 20;
+
+function enLotesStorage<T>(items: T[], tamano: number): T[][] {
+  const lotes: T[][] = [];
+  for (let i = 0; i < items.length; i += tamano) lotes.push(items.slice(i, i + tamano));
+  return lotes;
+}
+
+/**
+ * Purga POR COMPLETO un período CERRADO/ARCHIVADO: a diferencia de
+ * "Archivar" (nunca borra odt/prefactura), esto sí las borra, junto con sus
+ * PDF en Storage y el archivo original de cada importación — pensado para
+ * liberar espacio real en el plan Free de Supabase. Irreversible: no hay
+ * "restaurar" desde PURGADO. El respaldo (Excel + PDF) se descarga aparte,
+ * ANTES de llamar a esto, desde /api/periodos/{id}/respaldo.
+ *
+ * Los storage_key se recogen ANTES de llamar a purgar_periodo (para poder
+ * borrarlos) pero el borrado de Storage ocurre DESPUÉS de que la función SQL
+ * confirme éxito: si purgar_periodo falla (ej. período no está CERRADO/
+ * ARCHIVADO), el período no se tocó y sus archivos deben seguir existiendo.
+ */
+export async function purgarPeriodoAction(periodoId: string): Promise<ResultadoAccion> {
+  await requireRole(["ADMIN"]);
+  const supabase = await createClient();
+
+  const { data: prefacturas } = await supabase.from("prefactura").select("id").eq("periodo_id", periodoId);
+  const prefacturaIds = (prefacturas ?? []).map((p) => p.id);
+
+  const clavesPdf: string[] = [];
+  for (const lote of enLotesStorage(prefacturaIds, 500)) {
+    if (lote.length === 0) continue;
+    const { data } = await supabase.from("documento_pdf").select("storage_key").in("prefactura_id", lote);
+    clavesPdf.push(...(data ?? []).map((d) => d.storage_key));
+  }
+
+  const { data: importaciones } = await supabase
+    .from("importacion")
+    .select("storage_key")
+    .eq("periodo_id", periodoId);
+  const clavesImportacion = (importaciones ?? []).map((i) => i.storage_key);
+
+  const { error } = await supabase.rpc("purgar_periodo", { p_periodo_id: periodoId });
+  if (error) return { ok: false, error: error.message };
+
+  // Best-effort: la BD ya quedó limpia (que es lo que de verdad importa
+  // para el espacio de Postgres); si Storage falla acá, un archivo huérfano
+  // no tiene ningún efecto funcional porque ya nada lo referencia.
+  await Promise.all(
+    enLotesStorage(clavesPdf, CONCURRENCIA_BORRADO_STORAGE).map((lote) =>
+      lote.length > 0 ? supabase.storage.from("prefacturas").remove(lote) : Promise.resolve(),
+    ),
+  );
+  await Promise.all(
+    enLotesStorage(clavesImportacion, CONCURRENCIA_BORRADO_STORAGE).map((lote) =>
+      lote.length > 0 ? supabase.storage.from("imports").remove(lote) : Promise.resolve(),
+    ),
+  );
+
+  revalidatePath("/configuracion");
+  revalidatePath("/dashboard");
+  revalidatePath("/control-placa");
+  revalidatePath("/prefacturas");
+  revalidatePath("/importar");
+  return { ok: true };
+}

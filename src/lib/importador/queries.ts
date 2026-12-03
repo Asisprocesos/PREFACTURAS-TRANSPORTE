@@ -57,7 +57,7 @@ export async function listarPeriodosParaSelect() {
   const { data, error } = await supabase
     .from("periodo")
     .select("id, numero, nombre, fecha_inicio, fecha_fin, estado")
-    .neq("estado", "ARCHIVADO")
+    .in("estado", ["ABIERTO", "CERRADO"])
     .order("fecha_inicio", { ascending: false });
   if (error) throw error;
   return data ?? [];
