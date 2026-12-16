@@ -6,6 +6,7 @@ import { useState } from "react";
 import { useForm } from "react-hook-form";
 
 import { Button } from "@/components/ui/button";
+import { Combobox, type OpcionCombobox } from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { nombreTransportista } from "@/lib/transportistas/display";
@@ -38,6 +39,8 @@ export function VehiculoForm({
   const {
     register,
     handleSubmit,
+    setValue,
+    watch,
     formState: { errors, isSubmitting },
   } = useForm<VehiculoFormValues>({
     resolver: zodResolver(vehiculoFormSchema),
@@ -59,6 +62,10 @@ export function VehiculoForm({
       activo: vehiculo?.activo ?? true,
     },
   });
+
+  const opcionesTransportista: OpcionCombobox[] = transportistas
+    .map((t) => ({ valor: t.id, etiqueta: `${nombreTransportista(t)} — RUC ${t.ruc}`, textoBusqueda: t.ruc }))
+    .sort((a, b) => a.etiqueta.localeCompare(b.etiqueta));
 
   const onSubmit = handleSubmit(async (valores) => {
     setErrorServidor(null);
@@ -102,18 +109,14 @@ export function VehiculoForm({
         </div>
         <div className="space-y-2">
           <Label htmlFor="transportistaId">Transportista</Label>
-          <select
+          <Combobox
             id="transportistaId"
-            {...register("transportistaId")}
-            className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
-          >
-            <option value="">Sin asignar</option>
-            {transportistas.map((t) => (
-              <option key={t.id} value={t.id}>
-                {nombreTransportista(t)} — RUC {t.ruc}
-              </option>
-            ))}
-          </select>
+            opciones={opcionesTransportista}
+            valor={watch("transportistaId") ?? ""}
+            onCambiar={(v) => setValue("transportistaId", v)}
+            placeholder="Buscar por nombre o RUC..."
+            vacio="Sin asignar"
+          />
         </div>
         <div className="space-y-2">
           <Label htmlFor="propietario">Propietario</Label>

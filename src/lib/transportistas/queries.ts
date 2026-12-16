@@ -2,6 +2,7 @@ import "server-only";
 
 import { createClient } from "@/lib/supabase/server";
 import type { ContactoCorreo } from "@/lib/contactos/types";
+import { nombreTransportista } from "@/lib/transportistas/display";
 import type { Database } from "@/types/database.types";
 
 export type { ContactoCorreo };
@@ -78,10 +79,13 @@ export async function listarTransportistasParaSelect(): Promise<
   const { data, error } = await supabase
     .from("transportista")
     .select("id, razon_social, nombre")
-    .is("deleted_at", null)
-    .order("razon_social", { ascending: true });
+    .is("deleted_at", null);
   if (error) throw error;
-  return data ?? [];
+  // Se ordena por el nombre que realmente se muestra (nombreTransportista),
+  // no por razon_social: ver el mismo fix en vehiculos/queries.ts.
+  return (data ?? []).sort((a, b) =>
+    (nombreTransportista(a) ?? "").localeCompare(nombreTransportista(b) ?? ""),
+  );
 }
 
 export async function obtenerTransportista(id: string): Promise<Transportista | null> {

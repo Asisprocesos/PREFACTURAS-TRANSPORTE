@@ -1,6 +1,7 @@
 import "server-only";
 
 import { createClient } from "@/lib/supabase/server";
+import { nombreTransportista } from "@/lib/transportistas/display";
 import type { Database } from "@/types/database.types";
 
 export type Vehiculo = Database["public"]["Tables"]["vehiculo"]["Row"];
@@ -124,10 +125,15 @@ export async function listarTransportistasParaSelect() {
     .from("transportista")
     .select("id, razon_social, nombre, ruc")
     .is("deleted_at", null)
-    .eq("activo", true)
-    .order("razon_social", { ascending: true });
+    .eq("activo", true);
   if (error) throw error;
-  return data ?? [];
+  // Se ordena por el nombre que realmente se muestra (nombreTransportista:
+  // nombre comercial si existe, si no razón social) — ordenar por
+  // razon_social en SQL dejaba la lista visualmente desordenada cuando el
+  // nombre comercial no coincide con la razón social.
+  return (data ?? []).sort((a, b) =>
+    (nombreTransportista(a) ?? "").localeCompare(nombreTransportista(b) ?? ""),
+  );
 }
 
 /** Placas de vehículos activos, para sugerir al corregir la placa de una ODT (evita errores de tipeo). */
