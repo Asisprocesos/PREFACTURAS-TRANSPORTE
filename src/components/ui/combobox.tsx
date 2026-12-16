@@ -83,7 +83,7 @@ export function Combobox({
           align="start"
           sideOffset={4}
           style={{ width: anchoTrigger }}
-          className="bg-popover text-popover-foreground z-50 overflow-hidden rounded-md border shadow-md"
+          className="z-50 overflow-hidden rounded-md border bg-card text-card-foreground shadow-md"
         >
           <div className="border-b p-2">
             <input
