@@ -8,6 +8,17 @@ macros `MACRO CORTE 13 – 12` (instructivo IO-20304C).
 > fases. Ver la sección [Estado actual](#estado-actual) para lo que ya está
 > implementado y lo que falta.
 
+> **Nota (sesión Claude Code):** la tabla de abajo describe la fase inicial
+> de construcción. El sistema ya está **en uso real en producción** desde
+> entonces (importaciones de 10 000–17 000 filas, envío de correo real,
+> cierre/archivo/purga de períodos), con bugs reales encontrados y
+> corregidos y decisiones de arquitectura nuevas que esta tabla no refleja
+> (prefactura "mínima" sin vehículo/transportista, estado `ENVIADA_ZIP`,
+> "Purgar período", límites reales del plan Free de Supabase). Ver
+> [`CLAUDE.md`](CLAUDE.md) para el estado y las convenciones operativas
+> actuales antes de asumir que algo "no se ha probado contra un Supabase
+> real".
+
 ## Índice
 
 - [Arquitectura](#arquitectura)
