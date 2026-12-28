@@ -62,7 +62,15 @@ export async function confirmarLoteImportacionAction(
   }
 
   const resumen = data?.[0];
-  await marcarRegenerarPorGuias(supabase, resumen?.guias_actualizadas ?? []);
+  try {
+    await marcarRegenerarPorGuias(supabase, resumen?.guias_actualizadas ?? []);
+  } catch {
+    return {
+      ok: false,
+      error:
+        'Las ODT se actualizaron, pero no los totales de sus prefacturas. Vuelve a confirmar para continuar y luego pulsa "Generar prefacturas del período".',
+    };
+  }
 
   if (!resumen || resumen.filas_restantes === 0) {
     revalidatePath(`/importar/${importacionId}`);

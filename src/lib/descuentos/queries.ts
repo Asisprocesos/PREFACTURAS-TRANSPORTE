@@ -1,5 +1,6 @@
 import "server-only";
 
+import { consultarPorLotes } from "@/lib/consultas";
 import { createClient } from "@/lib/supabase/server";
 import type { Database } from "@/types/database.types";
 
@@ -26,14 +27,17 @@ export async function obtenerDescuentosPorOdt(
   if (odtIds.length === 0) return mapa;
 
   const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("descuento")
-    .select("odt_id, concepto, valor")
-    .in("odt_id", odtIds)
-    .is("deleted_at", null);
-  if (error) throw error;
+  const data = await consultarPorLotes(odtIds, (lote, desde, hasta) =>
+    supabase
+      .from("descuento")
+      .select("odt_id, concepto, valor")
+      .in("odt_id", lote)
+      .is("deleted_at", null)
+      .order("id")
+      .range(desde, hasta),
+  );
 
-  for (const d of data ?? []) {
+  for (const d of data) {
     if (!d.odt_id) continue;
     const actual = mapa.get(d.odt_id) ?? { total: 0, motivos: [] };
     actual.total += d.valor;

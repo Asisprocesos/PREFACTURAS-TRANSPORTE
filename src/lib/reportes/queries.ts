@@ -11,30 +11,22 @@ export type PrefacturaReporte = Database["public"]["Tables"]["prefactura"]["Row"
   periodo: { nombre: string } | null;
 };
 
-// Tope de seguridad: una prefactura PRINCIPAL es única por (vehículo,
-// período) — puede haber además 0..N secundarias/ajuste por placa (ver
-// Validación ODT / Escaneo) — así que el máximo real por período está
-// acotado con margen por la flota activa; 5000 cubre cualquier volumen
-// realista de LAARCOURIER incluso contando ajustes.
-const TOPE_FILAS_REPORTE = 5000;
-
 export async function obtenerPrefacturasReporte(
   periodoId: string,
   transportistaId?: string,
 ): Promise<PrefacturaReporte[]> {
   const supabase = await createClient();
-  let query = supabase
-    .from("prefactura")
-    .select(
-      "*, vehiculo:vehiculo_id(placa), transportista:transportista_id(razon_social, nombre, ruc), periodo:periodo_id(nombre)",
-    )
-    .eq("periodo_id", periodoId)
-    .order("created_at", { ascending: true })
-    .limit(TOPE_FILAS_REPORTE);
-  if (transportistaId) query = query.eq("transportista_id", transportistaId);
-  const { data, error } = await query;
-  if (error) throw error;
-  return (data ?? []) as unknown as PrefacturaReporte[];
+  const data = await obtenerTodasLasFilas((desde, hasta) => {
+    let query = supabase
+      .from("prefactura")
+      .select(
+        "*, vehiculo:vehiculo_id(placa), transportista:transportista_id(razon_social, nombre, ruc), periodo:periodo_id(nombre)",
+      )
+      .eq("periodo_id", periodoId);
+    if (transportistaId) query = query.eq("transportista_id", transportistaId);
+    return query.order("created_at", { ascending: true }).order("id").range(desde, hasta);
+  });
+  return data as unknown as PrefacturaReporte[];
 }
 
 export async function obtenerUltimosErroresEnvio(prefacturaIds: string[]): Promise<Map<string, string>> {
@@ -173,7 +165,7 @@ export interface PlacaSinVehiculo {
   valorTotal: number;
 }
 
-// Mismo tope de seguridad que obtenerPrefacturasReporte: acota el peor caso
+// Tope de seguridad: acota el peor caso
 // sin depender de una función agregada en la base de datos para un reporte
 // que en la práctica solo se usa para armar una carga masiva puntual.
 const TOPE_FILAS_PLACAS_SIN_VEHICULO = 5000;

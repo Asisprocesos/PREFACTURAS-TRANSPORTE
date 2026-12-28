@@ -7,13 +7,22 @@ import { marcarRequiereRegenerar, recalcularTotalesPrefacturasDeOdt } from "@/li
 import { createClient } from "@/lib/supabase/server";
 import type { ResultadoAccion } from "@/lib/types/acciones";
 
-async function revalidarPrefacturas(odtId: string) {
-  const marcadas = await marcarRequiereRegenerar(odtId);
-  const afectadas = await recalcularTotalesPrefacturasDeOdt(odtId);
-  const ids = new Set([...marcadas, ...afectadas]);
+async function revalidarPrefacturas(odtId: string): Promise<ResultadoAccion> {
+  const ids = new Set(await marcarRequiereRegenerar(odtId));
+  let resultado: ResultadoAccion = { ok: true };
+  try {
+    for (const id of await recalcularTotalesPrefacturasDeOdt(odtId)) ids.add(id);
+  } catch {
+    resultado = {
+      ok: false,
+      error:
+        'El descuento quedó guardado (no lo repitas), pero no se pudo actualizar el total. Pulsa "Generar prefacturas del período".',
+    };
+  }
   revalidatePath("/control-placa");
   revalidatePath("/prefacturas");
   for (const id of ids) revalidatePath(`/prefacturas/${id}`);
+  return resultado;
 }
 
 export async function crearDescuentoAction(
@@ -39,8 +48,7 @@ export async function crearDescuentoAction(
   });
   if (error) return { ok: false, error: "No se pudo registrar el descuento." };
 
-  await revalidarPrefacturas(odtId);
-  return { ok: true };
+  return revalidarPrefacturas(odtId);
 }
 
 export async function actualizarDescuentoAction(
@@ -68,8 +76,7 @@ export async function actualizarDescuentoAction(
     .eq("id", descuentoId);
   if (error) return { ok: false, error: "No se pudo corregir el descuento." };
 
-  await revalidarPrefacturas(descuento.odt_id);
-  return { ok: true };
+  return revalidarPrefacturas(descuento.odt_id);
 }
 
 export async function anularDescuentoAction(descuentoId: string): Promise<ResultadoAccion> {
@@ -90,6 +97,5 @@ export async function anularDescuentoAction(descuentoId: string): Promise<Result
     .eq("id", descuentoId);
   if (error) return { ok: false, error: "No se pudo anular el descuento." };
 
-  await revalidarPrefacturas(descuento.odt_id);
-  return { ok: true };
+  return revalidarPrefacturas(descuento.odt_id);
 }

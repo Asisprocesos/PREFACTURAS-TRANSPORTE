@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 
 import { requireRole } from "@/lib/auth/roles";
+import { consultarPorLotes, enLotes, obtenerTodasLasFilas, TAMANO_LOTE_IDS } from "@/lib/consultas";
 import { createClient } from "@/lib/supabase/server";
 import type { ResultadoAccion } from "@/lib/types/acciones";
 import type { Database } from "@/types/database.types";
@@ -60,38 +61,81 @@ export async function marcarRequiereRegenerar(odtId: string): Promise<string[]> 
  * generarPrefacturaSecundariaAction) no se toca ahí, así que sin este
  * recálculo explícito su total quedaría congelado con el valor viejo tras
  * corregir la ODT o aplicarle/quitarle un descuento.
+ *
+ * Lanza si no pudo leer TODAS las ODT o descuentos, antes de guardar nada:
+ * sumar sobre una lectura fallida escribiría un total de 0.
  */
 export async function recalcularTotalesPrefacturasDeOdt(odtId: string): Promise<string[]> {
   const supabase = await createClient();
-  const { data: detalle } = await supabase
+  const { data: detalle, error: errorDetalle } = await supabase
     .from("prefactura_detalle")
     .select("prefactura_id")
     .eq("odt_id", odtId);
+  if (errorDetalle) throw new Error(errorDetalle.message);
   const prefacturaIds = [...new Set((detalle ?? []).map((d) => d.prefactura_id))];
 
   for (const prefacturaId of prefacturaIds) {
-    const { data: todoElDetalle } = await supabase
-      .from("prefactura_detalle")
-      .select("odt_id")
-      .eq("prefactura_id", prefacturaId);
-    const odtIds = (todoElDetalle ?? []).map((d) => d.odt_id);
+    const congeladas = (await obtenerTodasLasFilas((desde, hasta) =>
+      supabase
+        .from("prefactura_detalle")
+        .select("odt_id, odt:odt_id(valor, valor_final)")
+        .eq("prefactura_id", prefacturaId)
+        .order("odt_id")
+        .range(desde, hasta),
+    )) as unknown as { odt_id: string; odt: { valor: number; valor_final: number | null } }[];
+    const totalOdt = congeladas.reduce((acc, d) => acc + (d.odt.valor_final ?? d.odt.valor), 0);
 
-    const { data: odts } = await supabase.from("odt").select("valor, valor_final").in("id", odtIds);
-    const totalOdt = (odts ?? []).reduce((acc, o) => acc + (o.valor_final ?? o.valor), 0);
+    const descuentos = await consultarPorLotes(
+      congeladas.map((d) => d.odt_id),
+      (lote, desde, hasta) =>
+        supabase
+          .from("descuento")
+          .select("valor")
+          .in("odt_id", lote)
+          .is("deleted_at", null)
+          .order("id")
+          .range(desde, hasta),
+    );
+    const totalDescuentos = descuentos.reduce((acc, d) => acc + d.valor, 0);
 
-    const { data: descuentos } = await supabase
-      .from("descuento")
-      .select("valor")
-      .in("odt_id", odtIds)
-      .is("deleted_at", null);
-    const totalDescuentos = (descuentos ?? []).reduce((acc, d) => acc + d.valor, 0);
-
-    await supabase
+    const { error } = await supabase
       .from("prefactura")
       .update({ total_odt: totalOdt, total_descuentos: totalDescuentos, total: totalOdt - totalDescuentos })
       .eq("id", prefacturaId);
+    if (error) throw new Error(error.message);
   }
 
+  return prefacturaIds;
+}
+
+/** Versión en bloque de marcarRequiereRegenerar: una por una, miles de ODT agotan el tiempo de la función. */
+async function marcarRequierenRegenerarEnBloque(odtIds: string[]): Promise<string[]> {
+  const supabase = await createClient();
+  const detalle = await consultarPorLotes(odtIds, (lote, desde, hasta) =>
+    supabase
+      .from("prefactura_detalle")
+      .select("prefactura_id")
+      .in("odt_id", lote)
+      .order("id")
+      .range(desde, hasta),
+  );
+  const prefacturaIds = [...new Set(detalle.map((d) => d.prefactura_id))];
+  const vigentes = await consultarPorLotes(prefacturaIds, (lote, desde, hasta) =>
+    supabase
+      .from("documento_pdf")
+      .select("prefactura_id")
+      .in("prefactura_id", lote)
+      .eq("estado", "VIGENTE")
+      .order("id")
+      .range(desde, hasta),
+  );
+  for (const lote of enLotes([...new Set(vigentes.map((d) => d.prefactura_id))], TAMANO_LOTE_IDS)) {
+    const { error } = await supabase
+      .from("prefactura")
+      .update({ estado: "REQUIERE_REGENERAR" })
+      .in("id", lote);
+    if (error) throw new Error(error.message);
+  }
   return prefacturaIds;
 }
 
@@ -179,8 +223,13 @@ export async function corregirOdtAction(
   if ((campo === "valor_final" || campo === "placa_normalizada") && odt.periodo_id) {
     await supabase.rpc("generar_prefacturas_periodo", { p_periodo_id: odt.periodo_id });
   }
+  let errorTotales = false;
   if (campo === "valor_final") {
-    await recalcularTotalesPrefacturasDeOdt(odtId);
+    try {
+      await recalcularTotalesPrefacturasDeOdt(odtId);
+    } catch {
+      errorTotales = true;
+    }
   }
 
   // Tras generar_prefacturas_periodo, la ODT puede haber quedado congelada
@@ -194,8 +243,17 @@ export async function corregirOdtAction(
   revalidatePath("/control-placa");
   revalidatePath("/prefacturas");
   for (const id of prefacturaIds) revalidatePath(`/prefacturas/${id}`);
+  if (errorTotales) {
+    return {
+      ok: false,
+      error:
+        "La ODT se corrigió, pero no se pudo actualizar el total de su prefactura. Vuelve a guardar la corrección.",
+    };
+  }
   return { ok: true };
 }
+
+const CONCURRENCIA_CORRECCION = 5;
 
 export interface ResultadoCorreccionMasiva extends ResultadoAccion {
   afectadas?: number;
@@ -216,41 +274,79 @@ export async function corregirOdtMasivoAction(datos: {
   const nuevoCentroCosto = datos.nuevoCentroCosto.trim().toUpperCase();
 
   const supabase = await createClient();
-  const { data: odts, error } = await supabase
-    .from("odt")
-    .select("id, tipo_ruta, centro_costo_final")
-    .eq("periodo_id", datos.periodoId)
-    .eq("tipo_ruta", datos.tipoRutaActual);
-  if (error) return { ok: false, error: "No se pudo buscar las ODT." };
-  if (!odts || odts.length === 0) return { ok: true, afectadas: 0 };
+  // Los ids se reúnen todos antes de modificar: la corrección cambia el mismo
+  // campo por el que se filtra, y paginar mientras se modifica saltaría filas.
+  let odts: { id: string; tipo_ruta: string | null }[];
+  try {
+    odts = await obtenerTodasLasFilas((desde, hasta) =>
+      supabase
+        .from("odt")
+        .select("id, tipo_ruta")
+        .eq("periodo_id", datos.periodoId)
+        .eq("tipo_ruta", datos.tipoRutaActual)
+        .order("id")
+        .range(desde, hasta),
+    );
+  } catch {
+    return { ok: false, error: "No se pudo buscar las ODT." };
+  }
+  if (odts.length === 0) return { ok: true, afectadas: 0 };
 
-  const ids = odts.map((o) => o.id);
-  const { error: errorUpdate } = await supabase
-    .from("odt")
-    .update({ tipo_ruta: nuevoTipoRuta, centro_costo_final: nuevoCentroCosto })
-    .in("id", ids);
-  if (errorUpdate) return { ok: false, error: "No se pudo aplicar la corrección masiva." };
+  const ids: string[] = [];
+  let errorHistorial = false;
+  for (const grupo of enLotes(enLotes(odts, TAMANO_LOTE_IDS), CONCURRENCIA_CORRECCION)) {
+    await Promise.all(
+      grupo.map(async (lote) => {
+        const idsLote = lote.map((o) => o.id);
+        const { error } = await supabase
+          .from("odt")
+          .update({ tipo_ruta: nuevoTipoRuta, centro_costo_final: nuevoCentroCosto })
+          .in("id", idsLote);
+        if (error) return;
+        ids.push(...idsLote);
+        const { error: errorInsert } = await supabase.from("odt_correccion").insert(
+          lote.map((o) => ({
+            odt_id: o.id,
+            campo: "tipo_ruta",
+            valor_anterior: o.tipo_ruta,
+            valor_nuevo: nuevoTipoRuta,
+            motivo: datos.motivo,
+            usuario: perfil.userId,
+          })),
+        );
+        if (errorInsert) errorHistorial = true;
+      }),
+    );
+  }
+  if (ids.length === 0) return { ok: false, error: "No se pudo aplicar la corrección masiva." };
 
-  const correcciones = odts.map((o) => ({
-    odt_id: o.id,
-    campo: "tipo_ruta",
-    valor_anterior: o.tipo_ruta,
-    valor_nuevo: nuevoTipoRuta,
-    motivo: datos.motivo,
-    usuario: perfil.userId,
-  }));
-  await supabase.from("odt_correccion").insert(correcciones);
+  const { error: errorGenerar } = await supabase.rpc("generar_prefacturas_periodo", {
+    p_periodo_id: datos.periodoId,
+  });
 
-  await supabase.rpc("generar_prefacturas_periodo", { p_periodo_id: datos.periodoId });
-
-  const prefacturaIdsAfectadas = new Set<string>();
-  for (const odtId of ids) {
-    const marcadas = await marcarRequiereRegenerar(odtId);
-    for (const id of marcadas) prefacturaIdsAfectadas.add(id);
+  let prefacturaIdsAfectadas: string[] = [];
+  let errorMarcar = false;
+  try {
+    prefacturaIdsAfectadas = await marcarRequierenRegenerarEnBloque(ids);
+  } catch {
+    errorMarcar = true;
   }
 
   revalidatePath("/control-placa");
   revalidatePath("/prefacturas");
   for (const id of prefacturaIdsAfectadas) revalidatePath(`/prefacturas/${id}`);
+
+  const avisos: string[] = [];
+  if (ids.length < odts.length) avisos.push("Vuelve a aplicar la corrección para completar las que faltan.");
+  if (errorGenerar) avisos.push('Pulsa "Generar prefacturas del período" para actualizarlas.');
+  if (errorMarcar) avisos.push("Regenera los PDF del período: no se pudo marcar cuáles cambiaron.");
+  if (errorHistorial) avisos.push("No se pudo guardar el motivo de todas las correcciones.");
+  if (avisos.length > 0) {
+    return {
+      ok: false,
+      afectadas: ids.length,
+      error: `Se corrigieron ${ids.length} de ${odts.length} ODT. ${avisos.join(" ")}`,
+    };
+  }
   return { ok: true, afectadas: ids.length };
 }

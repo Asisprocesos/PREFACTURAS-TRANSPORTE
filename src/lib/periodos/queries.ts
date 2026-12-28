@@ -39,7 +39,7 @@ export async function obtenerOdtPeriodoParaArchivo(periodoId: string): Promise<O
 }
 
 // Los "Completo" traen todo sin tope (a diferencia de
-// obtenerOdtPeriodoParaArchivo y obtenerPrefacturasReporte): alimentan el
+// obtenerOdtPeriodoParaArchivo): alimentan el
 // respaldo de "Purgar período", el único registro que queda después de
 // borrar, así que truncarlo en silencio perdería datos.
 export async function obtenerOdtPeriodoCompleto(periodoId: string): Promise<OdtParaArchivo[]> {
@@ -50,6 +50,7 @@ export async function obtenerOdtPeriodoCompleto(periodoId: string): Promise<OdtP
       .select("guia, placa_normalizada, centro_costo_final, valor, valor_final, fecha_creacion")
       .eq("periodo_id", periodoId)
       .order("fecha_creacion", { ascending: true })
+      .order("id")
       .range(desde, hasta),
   );
 }
@@ -57,7 +58,7 @@ export async function obtenerOdtPeriodoCompleto(periodoId: string): Promise<OdtP
 export async function obtenerNovedadesPeriodoCompleto(periodoId: string): Promise<Novedad[]> {
   const supabase = await createClient();
   return obtenerTodasLasFilas<Novedad>((desde, hasta) =>
-    supabase.from("novedad").select("*").eq("periodo_id", periodoId).range(desde, hasta),
+    supabase.from("novedad").select("*").eq("periodo_id", periodoId).order("id").range(desde, hasta),
   );
 }
 

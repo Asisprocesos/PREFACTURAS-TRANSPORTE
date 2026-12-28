@@ -1,6 +1,7 @@
 import * as XLSX from "xlsx";
 
 import { requireRole } from "@/lib/auth/roles";
+import { consultarPorLotes, enLotes } from "@/lib/consultas";
 import { crearZipPrefacturas } from "@/lib/correo/zip";
 import { obtenerNovedadesPeriodoCompleto, obtenerOdtPeriodoCompleto } from "@/lib/periodos/queries";
 import { filasPrefacturas } from "@/lib/reportes/generar";
@@ -12,14 +13,7 @@ export const runtime = "nodejs";
 // puede tardar bastante más que una respuesta normal.
 export const maxDuration = 300;
 
-const TAMANO_LOTE = 500;
 const CONCURRENCIA_DESCARGA = 20;
-
-function enLotes<T>(items: T[], tamano: number): T[][] {
-  const lotes: T[][] = [];
-  for (let i = 0; i < items.length; i += tamano) lotes.push(items.slice(i, i + tamano));
-  return lotes;
-}
 
 /**
  * Respaldo completo de un período, para descargar ANTES de "Purgar período"
@@ -29,7 +23,8 @@ function enLotes<T>(items: T[], tamano: number): T[][] {
  * consultas sin tope (obtenerOdtPeriodoCompleto/obtenerNovedadesPeriodoCompleto,
  * paginadas) en vez de los helpers con límite de seguridad que usa Archivar.
  * Incluye Excel (Prefacturas + ODT + Novedades) y el PDF VIGENTE de cada
- * prefactura, todo en un solo ZIP.
+ * prefactura, todo en un solo ZIP. Si algún PDF no se pudo descargar, el ZIP
+ * lo dice en su nombre y adentro lista cuáles faltan.
  */
 export async function GET(request: Request, { params }: { params: Promise<{ id: string }> }) {
   await requireRole(["ADMIN"]);
@@ -88,27 +83,32 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
   );
   const excelBuffer = XLSX.write(libro, { type: "buffer", bookType: "xlsx" }) as Buffer;
 
-  const prefacturaIds = prefacturas.map((p) => p.id);
-  const documentos: { storage_key: string; nombre_archivo: string }[] = [];
-  for (const lote of enLotes(prefacturaIds, TAMANO_LOTE)) {
-    const { data, error } = await supabase
-      .from("documento_pdf")
-      .select("storage_key, nombre_archivo")
-      .in("prefactura_id", lote)
-      .eq("estado", "VIGENTE");
-    if (error)
-      return Response.json({ error: "No se pudieron consultar los PDF del período." }, { status: 500 });
-    documentos.push(...(data ?? []));
-  }
+  const documentos = await consultarPorLotes(
+    prefacturas.map((p) => p.id),
+    (lote, desde, hasta) =>
+      supabase
+        .from("documento_pdf")
+        .select("storage_key, nombre_archivo")
+        .in("prefactura_id", lote)
+        .eq("estado", "VIGENTE")
+        .order("id")
+        .range(desde, hasta),
+  );
 
   const archivos: { nombreArchivo: string; contenido: Buffer }[] = [
     { nombreArchivo: "resumen.xlsx", contenido: excelBuffer },
   ];
+  const faltantes: string[] = [];
   for (const lote of enLotes(documentos, CONCURRENCIA_DESCARGA)) {
     const descargados = await Promise.all(
       lote.map(async (doc) => {
-        const { data: blob } = await supabase.storage.from("prefacturas").download(doc.storage_key);
-        if (!blob) return null;
+        const bucket = supabase.storage.from("prefacturas");
+        const blob =
+          (await bucket.download(doc.storage_key)).data ?? (await bucket.download(doc.storage_key)).data;
+        if (!blob) {
+          faltantes.push(doc.nombre_archivo);
+          return null;
+        }
         return {
           nombreArchivo: `pdfs/${doc.nombre_archivo}`,
           contenido: Buffer.from(await blob.arrayBuffer()),
@@ -118,8 +118,17 @@ export async function GET(request: Request, { params }: { params: Promise<{ id: 
     for (const d of descargados) if (d) archivos.push(d);
   }
 
+  if (faltantes.length > 0) {
+    archivos.push({
+      nombreArchivo: "ATENCION-PDF-FALTANTES.txt",
+      contenido: Buffer.from(
+        `Este respaldo está INCOMPLETO. No se pudieron descargar estos PDF:\r\n\r\n${faltantes.join("\r\n")}\r\n\r\nNo purgues el período: vuelve a descargar el respaldo.\r\n`,
+      ),
+    });
+  }
+
   const zipBuffer = await crearZipPrefacturas(archivos);
-  const nombreZip = `respaldo-${(periodo.nombre ?? periodoId).replace(/[^\w.-]+/g, "_")}.zip`;
+  const nombreZip = `respaldo-${faltantes.length > 0 ? "INCOMPLETO-" : ""}${(periodo.nombre ?? periodoId).replace(/[^\w.-]+/g, "_")}.zip`;
 
   return new Response(new Blob([new Uint8Array(zipBuffer)]), {
     headers: {
