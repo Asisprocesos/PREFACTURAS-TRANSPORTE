@@ -36,10 +36,10 @@ export interface ListarDocumentosParams extends FiltrosRepositorio {
 
 /**
  * `documento_pdf` no tiene columnas directas de placa/transportista/período
- * (esos viven en `prefactura`), así que los filtros que dependen de ellos
- * se resuelven primero contra `prefactura` y luego se filtra `documento_pdf`
- * por `prefactura_id IN (...)`. Documentado porque no es obvio a partir de
- * la firma de la función.
+ * (esos viven en `prefactura`), así que se filtra sobre la relación con
+ * `!inner`. No resolver antes los ids para pasarlos en un `IN (...)`: con un
+ * período de cientos de prefacturas la URL excede el límite y la pantalla
+ * respondía 500.
  */
 export async function listarDocumentos({
   pagina,
@@ -58,36 +58,22 @@ export async function listarDocumentos({
   const desdeIdx = (pagina - 1) * tamanoPagina;
   const hastaIdx = desdeIdx + tamanoPagina - 1;
 
-  let prefacturaIds: string[] | null = null;
-  const necesitaFiltroPrefactura = periodoId || transportistaId || placa || numero;
-
-  if (necesitaFiltroPrefactura) {
-    let filtroPrefactura = supabase.from("prefactura").select("id, vehiculo:vehiculo_id(placa)");
-    if (periodoId) filtroPrefactura = filtroPrefactura.eq("periodo_id", periodoId);
-    if (transportistaId) filtroPrefactura = filtroPrefactura.eq("transportista_id", transportistaId);
-    if (numero) filtroPrefactura = filtroPrefactura.ilike("numero", `%${numero}%`);
-    const { data } = await filtroPrefactura;
-    let filtradas = data ?? [];
-    if (placa) {
-      const placaNorm = placa.toUpperCase().replace(/[-\s]/g, "");
-      filtradas = filtradas.filter((p) =>
-        (p as unknown as { vehiculo: { placa: string } | null }).vehiculo?.placa.includes(placaNorm),
-      );
-    }
-    prefacturaIds = filtradas.map((p) => p.id);
-    if (prefacturaIds.length === 0) return { filas: [], total: 0 };
-  }
-
   let query = supabase
     .from("documento_pdf")
     .select(
-      "*, prefactura:prefactura_id(id, numero, estado, placa_normalizada, vehiculo:vehiculo_id(placa), transportista:transportista_id(razon_social, nombre, ruc), periodo:periodo_id(id, nombre))",
+      "*, prefactura:prefactura_id!inner(id, numero, estado, placa_normalizada, vehiculo:vehiculo_id(placa), transportista:transportista_id(razon_social, nombre, ruc), periodo:periodo_id(id, nombre))",
       { count: "exact" },
     )
     .order("generado_en", { ascending: false })
     .range(desdeIdx, hastaIdx);
 
-  if (prefacturaIds) query = query.in("prefactura_id", prefacturaIds);
+  if (periodoId) query = query.eq("prefactura.periodo_id", periodoId);
+  if (transportistaId) query = query.eq("prefactura.transportista_id", transportistaId);
+  if (numero) query = query.ilike("prefactura.numero", `%${numero}%`);
+  if (placa) {
+    const placaNorm = placa.toUpperCase().replace(/[-\s]/g, "");
+    query = query.ilike("prefactura.placa_normalizada", `%${placaNorm}%`);
+  }
   if (estadoDocumento) query = query.eq("estado", estadoDocumento);
   if (anio) query = query.gte("generado_en", `${anio}-01-01`).lt("generado_en", `${Number(anio) + 1}-01-01`);
   if (mes && anio) {
