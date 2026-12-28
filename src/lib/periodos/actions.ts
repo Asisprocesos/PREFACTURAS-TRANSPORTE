@@ -7,13 +7,14 @@ import * as XLSX from "xlsx";
 
 import { defaultAppConfig } from "@/config/app.config";
 import { requireRole } from "@/lib/auth/roles";
+import { enLotes, obtenerTodasLasFilas } from "@/lib/consultas";
 import { filasPrefacturas } from "@/lib/reportes/generar";
 import { obtenerPrefacturasReporte } from "@/lib/reportes/queries";
 import { createClient } from "@/lib/supabase/server";
 import type { ResultadoAccion } from "@/lib/types/acciones";
 
 import { crearPeriodoConRango } from "./crear";
-import { contarNovedadesErrorAbiertas, listarPeriodosAdmin, obtenerOdtPeriodoParaArchivo } from "./queries";
+import { contarNovedadesErrorAbiertas, listarPeriodosAdmin, obtenerOdtPeriodoCompleto } from "./queries";
 
 export interface ResultadoCrearPeriodo extends ResultadoAccion {
   periodoId?: string;
@@ -64,6 +65,42 @@ export async function cerrarPeriodoAction(periodoId: string): Promise<ResultadoA
 }
 
 /**
+ * Agrega al índice solo las guías que faltan, porque un período se puede
+ * restaurar y volver a archivar. Si algo falla no se bloquea el archivado:
+ * purgar_periodo completa las que falten antes de borrar.
+ */
+async function completarIndiceHistorico(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  periodoId: string,
+  odt: Awaited<ReturnType<typeof obtenerOdtPeriodoCompleto>>,
+): Promise<void> {
+  try {
+    const existentes = await obtenerTodasLasFilas((desde, hasta) =>
+      supabase
+        .from("odt_indice_historico")
+        .select("guia")
+        .eq("periodo_id", periodoId)
+        .order("id")
+        .range(desde, hasta),
+    );
+    const yaEsta = new Set(existentes.map((f) => f.guia));
+    const nuevas = odt
+      .filter((o) => !yaEsta.has(o.guia))
+      .map((o) => ({
+        guia: o.guia,
+        placa: o.placa_normalizada,
+        periodo_id: periodoId,
+        valor: o.valor_final ?? o.valor,
+      }));
+    for (const grupo of enLotes(enLotes(nuevas, 1000), 5)) {
+      await Promise.all(grupo.map((lote) => supabase.from("odt_indice_historico").insert(lote)));
+    }
+  } catch {
+    // Ver comentario de la función.
+  }
+}
+
+/**
  * Archiva un período CERRADO: exporta ODT + prefacturas a un snapshot .xlsx
  * en el bucket `archivo`, registra `archivo_periodo` y construye el índice
  * liviano `odt_indice_historico`. No borra `odt`/`prefactura`: el snapshot
@@ -78,10 +115,19 @@ export async function archivarPeriodoAction(periodoId: string): Promise<Resultad
   if (!periodo) return { ok: false, error: "Período no encontrado." };
   if (periodo.estado !== "CERRADO") return { ok: false, error: "Solo se pueden archivar períodos cerrados." };
 
-  const [odt, prefacturas] = await Promise.all([
-    obtenerOdtPeriodoParaArchivo(periodoId),
-    obtenerPrefacturasReporte(periodoId),
-  ]);
+  let odt: Awaited<ReturnType<typeof obtenerOdtPeriodoCompleto>>;
+  let prefacturas: Awaited<ReturnType<typeof obtenerPrefacturasReporte>>;
+  try {
+    [odt, prefacturas] = await Promise.all([
+      obtenerOdtPeriodoCompleto(periodoId),
+      obtenerPrefacturasReporte(periodoId),
+    ]);
+  } catch {
+    return {
+      ok: false,
+      error: "No se pudieron leer todas las ODT y prefacturas del período. No se archivó.",
+    };
+  }
 
   const libro = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(libro, XLSX.utils.json_to_sheet(filasPrefacturas(prefacturas)), "Prefacturas");
@@ -117,18 +163,14 @@ export async function archivarPeriodoAction(periodoId: string): Promise<Resultad
   });
   if (errorArchivo) return { ok: false, error: "No se pudo registrar el respaldo del período." };
 
-  if (odt.length > 0) {
-    await supabase.from("odt_indice_historico").insert(
-      odt.map((o) => ({
-        guia: o.guia,
-        placa: o.placa_normalizada,
-        periodo_id: periodoId,
-        valor: o.valor_final ?? o.valor,
-      })),
-    );
-  }
+  await completarIndiceHistorico(supabase, periodoId, odt);
 
-  await supabase.from("periodo").update({ estado: "ARCHIVADO" }).eq("id", periodoId);
+  const { error: errorEstado } = await supabase
+    .from("periodo")
+    .update({ estado: "ARCHIVADO" })
+    .eq("id", periodoId);
+  if (errorEstado)
+    return { ok: false, error: "Se guardó el Excel, pero no se pudo marcar el período como archivado." };
 
   revalidatePath("/configuracion");
   return { ok: true };

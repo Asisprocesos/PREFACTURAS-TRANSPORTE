@@ -22,26 +22,9 @@ export type OdtParaArchivo = Pick<
   "guia" | "placa_normalizada" | "centro_costo_final" | "valor" | "valor_final" | "fecha_creacion"
 >;
 
-// Tope de seguridad para el snapshot de archivado: un período de LAARCOURIER
-// no debería superar este volumen de ODT; si lo hace, conviene paginar el
-// export en vez de subir el límite a ciegas.
-const TOPE_ODT_ARCHIVO = 20000;
-
-export async function obtenerOdtPeriodoParaArchivo(periodoId: string): Promise<OdtParaArchivo[]> {
-  const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("odt")
-    .select("guia, placa_normalizada, centro_costo_final, valor, valor_final, fecha_creacion")
-    .eq("periodo_id", periodoId)
-    .limit(TOPE_ODT_ARCHIVO);
-  if (error) throw error;
-  return data ?? [];
-}
-
-// Los "Completo" traen todo sin tope (a diferencia de
-// obtenerOdtPeriodoParaArchivo): alimentan el
+// Los "Completo" traen todo sin tope: alimentan el Excel de "Archivar" y el
 // respaldo de "Purgar período", el único registro que queda después de
-// borrar, así que truncarlo en silencio perdería datos.
+// borrar, así que truncarlos en silencio perdería datos.
 export async function obtenerOdtPeriodoCompleto(periodoId: string): Promise<OdtParaArchivo[]> {
   const supabase = await createClient();
   return obtenerTodasLasFilas<OdtParaArchivo>((desde, hasta) =>
