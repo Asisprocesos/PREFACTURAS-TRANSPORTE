@@ -1,6 +1,7 @@
 import "server-only";
 
 import type { Novedad } from "@/lib/prefacturas/queries";
+import { obtenerTodasLasFilas } from "@/lib/consultas";
 import { createClient } from "@/lib/supabase/server";
 import type { Database } from "@/types/database.types";
 
@@ -37,37 +38,10 @@ export async function obtenerOdtPeriodoParaArchivo(periodoId: string): Promise<O
   return data ?? [];
 }
 
-const TAMANO_PAGINA_RESPALDO = 1000;
-
-/**
- * Trae TODAS las filas sin tope (a diferencia de obtenerOdtPeriodoParaArchivo
- * y obtenerPrefacturasReporte, que sí tienen un límite de seguridad): este
- * helper alimenta el respaldo de "Purgar período" — el único registro que
- * queda después de borrar de verdad, así que truncarlo en silencio borraría
- * datos sin haberlos respaldado de verdad. PostgREST limita cada página a
- * ~1000 filas por defecto, por eso se pagina con `.range()` hasta que una
- * página vuelve incompleta.
- */
-async function obtenerTodasLasFilas<T>(
-  pagina: (
-    desde: number,
-    hasta: number,
-  ) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
-): Promise<T[]> {
-  const resultado: T[] = [];
-  let desde = 0;
-  for (;;) {
-    const hasta = desde + TAMANO_PAGINA_RESPALDO - 1;
-    const { data, error } = await pagina(desde, hasta);
-    if (error) throw new Error(error.message);
-    const filas = data ?? [];
-    resultado.push(...filas);
-    if (filas.length < TAMANO_PAGINA_RESPALDO) break;
-    desde += TAMANO_PAGINA_RESPALDO;
-  }
-  return resultado;
-}
-
+// Los "Completo" traen todo sin tope (a diferencia de
+// obtenerOdtPeriodoParaArchivo y obtenerPrefacturasReporte): alimentan el
+// respaldo de "Purgar período", el único registro que queda después de
+// borrar, así que truncarlo en silencio perdería datos.
 export async function obtenerOdtPeriodoCompleto(periodoId: string): Promise<OdtParaArchivo[]> {
   const supabase = await createClient();
   return obtenerTodasLasFilas<OdtParaArchivo>((desde, hasta) =>

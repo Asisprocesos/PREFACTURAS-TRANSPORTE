@@ -3,6 +3,7 @@
 import { revalidatePath } from "next/cache";
 
 import { requireRole } from "@/lib/auth/roles";
+import { consultarPorLotes, enLotes, obtenerTodasLasFilas, TAMANO_LOTE_IDS } from "@/lib/consultas";
 import { createClient } from "@/lib/supabase/server";
 import type { ResultadoAccion } from "@/lib/types/acciones";
 
@@ -153,24 +154,31 @@ export async function eliminarPrefacturasPeriodoAction(
   await requireRole(["ADMIN"]);
   const supabase = await createClient();
 
-  const { data: prefacturas, error: errorConsulta } = await supabase
-    .from("prefactura")
-    .select("id")
-    .eq("periodo_id", periodoId);
-  if (errorConsulta) return { ok: false, error: "No se pudieron consultar las prefacturas del período." };
-  if (!prefacturas || prefacturas.length === 0) return { ok: true, eliminadas: 0 };
+  // Se consulta todo antes de borrar nada: si algo falla acá, el período
+  // queda intacto.
+  let ids: string[];
+  let claves: string[];
+  try {
+    const prefacturas = await obtenerTodasLasFilas((desde, hasta) =>
+      supabase.from("prefactura").select("id").eq("periodo_id", periodoId).order("id").range(desde, hasta),
+    );
+    ids = prefacturas.map((p) => p.id);
+    const documentos = await consultarPorLotes(ids, (lote, desde, hasta) =>
+      supabase
+        .from("documento_pdf")
+        .select("storage_key")
+        .in("prefactura_id", lote)
+        .order("id")
+        .range(desde, hasta),
+    );
+    claves = documentos.map((d) => d.storage_key);
+  } catch {
+    return { ok: false, error: "No se pudieron consultar las prefacturas y los PDF del período." };
+  }
+  if (ids.length === 0) return { ok: true, eliminadas: 0 };
 
-  const ids = prefacturas.map((p) => p.id);
-
-  const { data: documentos, error: errorDocumentos } = await supabase
-    .from("documento_pdf")
-    .select("storage_key")
-    .in("prefactura_id", ids);
-  if (errorDocumentos) return { ok: false, error: "No se pudieron consultar los PDF del período." };
-  if (documentos && documentos.length > 0) {
-    const { error: errorStorage } = await supabase.storage
-      .from("prefacturas")
-      .remove(documentos.map((d) => d.storage_key));
+  for (const lote of enLotes(claves, TAMANO_LOTE_IDS)) {
+    const { error: errorStorage } = await supabase.storage.from("prefacturas").remove(lote);
     if (errorStorage) {
       return {
         ok: false,
@@ -179,8 +187,10 @@ export async function eliminarPrefacturasPeriodoAction(
     }
   }
 
-  const { error: errorEnvios } = await supabase.from("envio_correo").delete().in("prefactura_id", ids);
-  if (errorEnvios) return { ok: false, error: "No se pudo eliminar el historial de envíos del período." };
+  for (const lote of enLotes(ids, TAMANO_LOTE_IDS)) {
+    const { error: errorEnvios } = await supabase.from("envio_correo").delete().in("prefactura_id", lote);
+    if (errorEnvios) return { ok: false, error: "No se pudo eliminar el historial de envíos del período." };
+  }
 
   const { error: errorBorrado, count } = await supabase
     .from("prefactura")

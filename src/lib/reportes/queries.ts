@@ -1,5 +1,6 @@
 import "server-only";
 
+import { consultarPorLotes, obtenerTodasLasFilas } from "@/lib/consultas";
 import { createClient } from "@/lib/supabase/server";
 import { nombreTransportista } from "@/lib/transportistas/display";
 import type { Database } from "@/types/database.types";
@@ -39,15 +40,18 @@ export async function obtenerPrefacturasReporte(
 export async function obtenerUltimosErroresEnvio(prefacturaIds: string[]): Promise<Map<string, string>> {
   if (prefacturaIds.length === 0) return new Map();
   const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("envio_correo")
-    .select("prefactura_id, error, created_at")
-    .in("prefactura_id", prefacturaIds)
-    .eq("estado", "ERROR")
-    .order("created_at", { ascending: false });
-  if (error) throw error;
+  const envios = await consultarPorLotes(prefacturaIds, (lote, desde, hasta) =>
+    supabase
+      .from("envio_correo")
+      .select("prefactura_id, error, created_at")
+      .in("prefactura_id", lote)
+      .eq("estado", "ERROR")
+      .order("created_at", { ascending: false })
+      .order("id")
+      .range(desde, hasta),
+  );
   const mapa = new Map<string, string>();
-  for (const fila of data ?? []) {
+  for (const fila of envios) {
     // prefactura_id es null en los envíos consolidados (ZIP a prefacturas
     // sin correo registrado, ver encolarEnviosAction); esos no aplican acá,
     // que busca el último error por prefactura individual.
@@ -79,15 +83,18 @@ export interface NovedadFueraDePeriodo {
  */
 export async function obtenerNovedadesFueraDePeriodo(periodoId: string): Promise<NovedadFueraDePeriodo[]> {
   const supabase = await createClient();
-  const { data, error } = await supabase
-    .from("novedad")
-    .select("id, placa, mensaje, resolucion, estado, periodo:periodo_id(nombre), entidad, entidad_id")
-    .eq("periodo_id", periodoId)
-    .ilike("mensaje", "%fuera del rango del período%")
-    .order("created_at", { ascending: true });
-  if (error) throw error;
+  const data = await obtenerTodasLasFilas((desde, hasta) =>
+    supabase
+      .from("novedad")
+      .select("id, placa, mensaje, resolucion, estado, periodo:periodo_id(nombre), entidad, entidad_id")
+      .eq("periodo_id", periodoId)
+      .ilike("mensaje", "%fuera del rango del período%")
+      .order("created_at", { ascending: true })
+      .order("id")
+      .range(desde, hasta),
+  );
 
-  const filas = (data ?? []) as unknown as {
+  const filas = data as unknown as {
     id: string;
     placa: string | null;
     resolucion: string | null;
@@ -98,43 +105,42 @@ export async function obtenerNovedadesFueraDePeriodo(periodoId: string): Promise
   }[];
 
   const odtIds = filas.filter((f) => f.entidad === "odt" && f.entidad_id).map((f) => f.entidad_id!);
-  const odtPorId = new Map<
-    string,
-    {
-      valor_final: number | null;
-      valor: number;
-      fecha_creacion: string;
-      vehiculo: { transportista: { razon_social: string; nombre: string | null } | null } | null;
-    }
-  >();
-  if (odtIds.length > 0) {
-    const { data: odtData } = await supabase
-      .from("odt")
-      .select(
-        "id, valor_final, valor, fecha_creacion, vehiculo:vehiculo_id(transportista:transportista_id(razon_social, nombre))",
-      )
-      .in("id", odtIds);
-    for (const o of (odtData ?? []) as unknown as {
-      id: string;
-      valor_final: number | null;
-      valor: number;
-      fecha_creacion: string;
-      vehiculo: { transportista: { razon_social: string; nombre: string | null } | null } | null;
-    }[]) {
-      odtPorId.set(o.id, o);
-    }
-  }
+  const [odts, detalles, { data: periodos, error: errorPeriodos }] = await Promise.all([
+    consultarPorLotes(odtIds, (lote, desde, hasta) =>
+      supabase
+        .from("odt")
+        .select(
+          "id, valor_final, valor, fecha_creacion, vehiculo:vehiculo_id(transportista:transportista_id(razon_social, nombre))",
+        )
+        .in("id", lote)
+        .order("id")
+        .range(desde, hasta),
+    ),
+    consultarPorLotes(odtIds, (lote, desde, hasta) =>
+      supabase
+        .from("prefactura_detalle")
+        .select("odt_id")
+        .in("odt_id", lote)
+        .order("odt_id")
+        .order("prefactura_id")
+        .range(desde, hasta),
+    ),
+    supabase.from("periodo").select("nombre, fecha_inicio, fecha_fin"),
+  ]);
+  if (errorPeriodos) throw errorPeriodos;
 
-  const prefacturadas = new Set<string>();
-  if (odtIds.length > 0) {
-    const { data: detalles } = await supabase
-      .from("prefactura_detalle")
-      .select("odt_id")
-      .in("odt_id", odtIds);
-    for (const d of detalles ?? []) prefacturadas.add(d.odt_id);
-  }
-
-  const { data: periodos } = await supabase.from("periodo").select("nombre, fecha_inicio, fecha_fin");
+  const odtPorId = new Map(
+    (
+      odts as unknown as {
+        id: string;
+        valor_final: number | null;
+        valor: number;
+        fecha_creacion: string;
+        vehiculo: { transportista: { razon_social: string; nombre: string | null } | null } | null;
+      }[]
+    ).map((o) => [o.id, o]),
+  );
+  const prefacturadas = new Set(detalles.map((d) => d.odt_id));
 
   function periodoRealParaFecha(fechaCreacion: string | undefined): string | null {
     if (!fechaCreacion) return null;
